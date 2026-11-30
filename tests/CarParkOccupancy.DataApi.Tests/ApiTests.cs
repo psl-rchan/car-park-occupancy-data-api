@@ -512,6 +512,7 @@ public class ApiTests
         Assert.Contains("Monday 2026-11-09 02:00 level 45 cap 400", prompt);
         Assert.Contains("Use this curve for emptying: when the drop starts, how fast it falls, and how much occupancy remains after it bottoms out. Do not predict 0 at an hour offset where last week still had residual cars. Do not smooth away the evening drop.", prompt);
         Assert.Contains("On weekday mornings about 08:00-10:00 HKT, if the recent 15-minute slope is up, hourOffset 1 must not revert toward a lower historical average or median. On weekday evenings about 17:00-19:00 HKT, if the recent slope is down, hourOffset 1 must not revert toward a higher historical average or median.", prompt);
+        Assert.Contains("On weekday evenings about 17:00-19:00 HKT, if last week's same-weekday curve shows occupancy rising sharply into the next hour (an evening arrival surge), hourOffset 1 must follow that fill and must not stay pinned to a still-low pre-surge level.", prompt);
         Assert.Contains("Without a clear recent upward slope, and when the latest level is not already high or rising toward capacity, do not forecast near-full or 100% of capacity.", prompt);
         Assert.DoesNotContain("Hard rule:", prompt);
 
@@ -736,6 +737,152 @@ public class ApiTests
 
         var clamped = OccupancyForecast.ApplyNoUnjustifiedFull(points, full);
         Assert.Equal(new[] { 4, 4, 4, 4, 4, 4 }, clamped.Select(h => h.CurrentLevel).ToArray());
+    }
+
+    [Fact]
+    public void ApplyWeekdayEveningFill_FillEvidence_FloorsOffset1_AndSkipsNoUnjustifiedFullSnap()
+    {
+        var hk = TimeSpan.FromHours(8);
+        // Monday 17:00 tip still low; last week Monday 18:00 was a clear arrival fill.
+        var tip = new DateTimeOffset(2026, 11, 16, 17, 0, 0, hk);
+        var weekAgoPlus1 = tip.AddHours(-OccupancyForecast.WeekHours + 1);
+        OccupancyPoint At(DateTimeOffset t, int level) => new()
+        {
+            SnapshotTime = t,
+            CountingCategory = "Total",
+            CurrentLevel = level,
+            Capacity = 33
+        };
+        var points = new[]
+        {
+            At(weekAgoPlus1, 33),
+            At(tip.AddMinutes(-45), 10),
+            At(tip.AddMinutes(-30), 10),
+            At(tip.AddMinutes(-15), 10),
+            At(tip, 10)
+        };
+        HourForecast[] nearFull =
+        [
+            new(1, 33), new(2, 33), new(3, 33), new(4, 33), new(5, 33), new(6, 33)
+        ];
+
+        var afterSnap = OccupancyForecast.ApplyNoUnjustifiedFull(points, nearFull);
+        Assert.Equal(10, afterSnap[0].CurrentLevel);
+
+        var filled = OccupancyForecast.ApplyWeekdayEveningFill(points, afterSnap);
+        // Midpoint floor (10 + 33) / 2 = 21; capacity cap still applies.
+        Assert.Equal(21, filled[0].CurrentLevel);
+        Assert.Equal(10, filled[1].CurrentLevel);
+
+        // Already-high offset 1 stays; floor only raises, does not lower.
+        HourForecast[] alreadyHigh =
+        [
+            new(1, 28), new(2, 30), new(3, 30), new(4, 30), new(5, 30), new(6, 30)
+        ];
+        var kept = OccupancyForecast.ApplyWeekdayEveningFill(points, alreadyHigh);
+        Assert.Equal(28, kept[0].CurrentLevel);
+    }
+
+    [Fact]
+    public void ApplyWeekdayEveningFill_MissingLastWeekPlus1_OrOutOfScope_LeavesUnchanged()
+    {
+        var hk = TimeSpan.FromHours(8);
+        OccupancyPoint At(DateTimeOffset t, int level, int cap = 33) => new()
+        {
+            SnapshotTime = t,
+            CountingCategory = "Total",
+            CurrentLevel = level,
+            Capacity = cap
+        };
+        HourForecast[] low =
+        [
+            new(1, 5), new(2, 5), new(3, 5), new(4, 5), new(5, 5), new(6, 5)
+        ];
+
+        // Weekday 17:00 but no last-week +1h sample → unchanged (existing rules alone).
+        var tip = new DateTimeOffset(2026, 11, 16, 17, 0, 0, hk);
+        var recentOnly = new[]
+        {
+            At(tip.AddMinutes(-45), 10),
+            At(tip.AddMinutes(-30), 10),
+            At(tip.AddMinutes(-15), 10),
+            At(tip, 10)
+        };
+        Assert.Equal(new[] { 5, 5, 5, 5, 5, 5 },
+            OccupancyForecast.ApplyWeekdayEveningFill(recentOnly, low).Select(h => h.CurrentLevel).ToArray());
+
+        // 1-vehicle bump is not substantially above → unchanged.
+        var tinyBump = new[]
+        {
+            At(tip.AddHours(-OccupancyForecast.WeekHours + 1), 11),
+            At(tip, 10)
+        };
+        Assert.Equal(new[] { 5, 5, 5, 5, 5, 5 },
+            OccupancyForecast.ApplyWeekdayEveningFill(tinyBump, low).Select(h => h.CurrentLevel).ToArray());
+
+        // Saturday evening with clear last-week fill → unchanged (weekend out of scope).
+        var saturday = new DateTimeOffset(2026, 11, 14, 17, 0, 0, hk);
+        var weekend = new[]
+        {
+            At(saturday.AddHours(-OccupancyForecast.WeekHours + 1), 33),
+            At(saturday, 10)
+        };
+        Assert.Equal(new[] { 5, 5, 5, 5, 5, 5 },
+            OccupancyForecast.ApplyWeekdayEveningFill(weekend, low).Select(h => h.CurrentLevel).ToArray());
+
+        // Night tip → unchanged.
+        var night = new DateTimeOffset(2026, 11, 16, 2, 0, 0, hk);
+        var nightPts = new[]
+        {
+            At(night.AddHours(-OccupancyForecast.WeekHours + 1), 33),
+            At(night, 10)
+        };
+        Assert.Equal(new[] { 5, 5, 5, 5, 5, 5 },
+            OccupancyForecast.ApplyWeekdayEveningFill(nightPts, low).Select(h => h.CurrentLevel).ToArray());
+
+        // Official 19:00 tip stays outside the 17:00–18:59 window → unchanged.
+        var at19 = new DateTimeOffset(2026, 11, 16, 19, 0, 0, hk);
+        var evening19 = new[]
+        {
+            At(at19.AddHours(-OccupancyForecast.WeekHours + 1), 33),
+            At(at19, 10)
+        };
+        Assert.Equal(new[] { 5, 5, 5, 5, 5, 5 },
+            OccupancyForecast.ApplyWeekdayEveningFill(evening19, low).Select(h => h.CurrentLevel).ToArray());
+    }
+
+    [Fact]
+    public void ApplyWeekdayEveningFill_DownwardEveningSlope_NoFillEvidence_StillHoldsOutflow()
+    {
+        var hk = TimeSpan.FromHours(8);
+        // Mild down at 18:00; last week +1h is not substantially above current → no fill floor.
+        var tip = new DateTimeOffset(2026, 11, 16, 18, 0, 0, hk);
+        OccupancyPoint At(DateTimeOffset t, int level) => new()
+        {
+            SnapshotTime = t,
+            CountingCategory = "Total",
+            CurrentLevel = level,
+            Capacity = 500
+        };
+        var points = new[]
+        {
+            At(tip.AddHours(-OccupancyForecast.WeekHours + 1), 280),
+            At(tip.AddMinutes(-45), 300),
+            At(tip.AddMinutes(-30), 295),
+            At(tip.AddMinutes(-15), 290),
+            At(tip, 285)
+        };
+        HourForecast[] revertHigh =
+        [
+            new(1, 400), new(2, 400), new(3, 400), new(4, 400), new(5, 400), new(6, 400)
+        ];
+
+        var held = OccupancyForecast.ApplyTransitionHold(points, revertHigh);
+        Assert.Equal(265, held[0].CurrentLevel);
+
+        var afterFill = OccupancyForecast.ApplyWeekdayEveningFill(points, held);
+        Assert.Equal(265, afterFill[0].CurrentLevel);
+        Assert.Equal(400, afterFill[1].CurrentLevel);
     }
 
     [Fact]
