@@ -153,6 +153,7 @@ app.MapGet("/api/occupancy/predict", async (
     hours = OccupancyForecast.ApplyTransitionHold(recent.Points, hours);
     hours = OccupancyForecast.ApplyResidualFloor(recent.Points, hours);
     hours = OccupancyForecast.ApplyNoUnjustifiedFull(recent.Points, hours);
+    hours = OccupancyForecast.ApplyWeekdayEveningFill(recent.Points, hours);
 
     return Results.Ok(new
     {
@@ -305,6 +306,7 @@ static async Task<int?> TryForecastPlusOneAsync(
         hours = OccupancyForecast.ApplyTransitionHold(points, hours);
         hours = OccupancyForecast.ApplyResidualFloor(points, hours);
         hours = OccupancyForecast.ApplyNoUnjustifiedFull(points, hours);
+        hours = OccupancyForecast.ApplyWeekdayEveningFill(points, hours);
         return hours.First(h => h.HourOffset == 1).CurrentLevel;
     }
     catch (GeminiException)
@@ -419,6 +421,8 @@ public static class OccupancyForecast
     const double HighOccupancyPercent = 70;
     // Near-full / full forecasts need inflow evidence when below HighOccupancyPercent.
     const double NearFullPercent = 90;
+    // Weekday evening fill: last-week +1h must clear this vehicle gap vs current (not a 1-car bump).
+    const int EveningFillMinVehiclesAbove = 3;
 
     // Asia/Hong_Kong is UTC+8 year-round.
     static DateTimeOffset HongKong(DateTimeOffset t) => t.ToOffset(TimeSpan.FromHours(8));
@@ -476,6 +480,7 @@ public static class OccupancyForecast
             History is oldest-first and skips the days in between: the same clock hours one week earlier (from {RecentHours} hours before that instant through the later of {HorizonHours} hours after it and 02:00 the next morning), then the last {RecentHours} hours at about 15-minute cadence.
             Compare the same weekday and the same clock time in that history. Follow the recent 15-45 minute climb or drop rather than smoothing away lunch and evening peaks.
             On weekday mornings about 08:00-10:00 HKT, if the recent 15-minute slope is up, hourOffset 1 must not revert toward a lower historical average or median. On weekday evenings about 17:00-19:00 HKT, if the recent slope is down, hourOffset 1 must not revert toward a higher historical average or median.
+            On weekday evenings about 17:00-19:00 HKT, if last week's same-weekday curve shows occupancy rising sharply into the next hour (an evening arrival surge), hourOffset 1 must follow that fill and must not stay pinned to a still-low pre-surge level.
             Without a clear recent upward slope, and when the latest level is not already high or rising toward capacity, do not forecast near-full or 100% of capacity.
             {slopeRule}Return exactly {HorizonHours} hourly forecasts for hourOffset 1 through {HorizonHours}, where 1 is one hour after the latest snapshot.
             currentLevel is an integer >= 0.{capRule}
@@ -606,6 +611,35 @@ public static class OccupancyForecast
             h.CurrentLevel >= nearFullAt
                 ? new HourForecast(h.HourOffset, latest.CurrentLevel)
                 : h).ToArray();
+    }
+
+    // Weekday evening arrival fill (Mon–Fri tip 17:00–18:59 HKT): last-week same-weekday +1h
+    // substantially above current justifies a floor on hourOffset 1 and overrides a
+    // NoUnjustifiedFull snap back to the still-low tip. Missing +1h leaves forecasts alone.
+    public static IReadOnlyList<HourForecast> ApplyWeekdayEveningFill(
+        IReadOnlyList<OccupancyPoint> points, IReadOnlyList<HourForecast> forecasts)
+    {
+        if (points.Count == 0) return forecasts;
+        var latest = points[^1];
+        var hk = HongKong(latest.SnapshotTime);
+        if (hk.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) return forecasts;
+        if (hk.Hour is < 17 or >= 19) return forecasts;
+
+        var weekPlus1 = HourlyNear(points, latest.SnapshotTime.AddHours(-WeekHours + 1), 1);
+        if (weekPlus1.Count == 0) return forecasts;
+        var fillLevel = weekPlus1[0].CurrentLevel;
+        if (fillLevel - latest.CurrentLevel < EveningFillMinVehiclesAbove) return forecasts;
+
+        var floor = (latest.CurrentLevel + fillLevel) / 2;
+        var cap = latest.Capacity;
+        return forecasts.Select(h =>
+        {
+            if (h.HourOffset != 1) return h;
+            var level = h.CurrentLevel < floor ? floor : h.CurrentLevel;
+            if (cap > 0 && level > cap) level = cap;
+            if (level < 0) level = 0;
+            return new HourForecast(1, level);
+        }).ToArray();
     }
 
     static string SlopeRule(IReadOnlyList<OccupancyPoint> points)
