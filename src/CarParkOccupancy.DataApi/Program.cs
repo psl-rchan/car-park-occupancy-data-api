@@ -457,12 +457,11 @@ public static class OccupancyForecast
         return new DateTimeOffset(start.Year, start.Month, start.Day, 8, 0, 0, start.Offset).AddDays(1);
     }
 
+    const double HistoryStepMinutes = 15;
+
     public static string BuildPrompt(string carParkCode, string category, IReadOnlyList<OccupancyPoint> points)
     {
-        var history = string.Join(',', points.Select(p =>
-            "{\"t\":\"" + HongKong(p.SnapshotTime).ToString("ddd yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture)
-            + "\",\"level\":" + p.CurrentLevel.ToString(CultureInfo.InvariantCulture)
-            + ",\"cap\":" + p.Capacity.ToString(CultureInfo.InvariantCulture) + "}"));
+        var history = FormatCompactHistory(points);
         var cap = points[^1].Capacity;
         var latestInstant = points[^1].SnapshotTime;
         var latest = HongKong(latestInstant);
@@ -485,6 +484,7 @@ public static class OccupancyForecast
             Forecast CurrentLevel (vehicles currently parked) for car park {carParkCode}, counting category {category}.
             Times are Asia/Hong_Kong. The latest snapshot is {weekday} {latestText}. Latest capacity is {cap}.
             History is oldest-first and skips the days in between: the same clock hours one week earlier (from {RecentHours} hours before that instant through the later of {HorizonHours} hours after it and 02:00 the next morning), then the last {RecentHours} hours at about 15-minute cadence.
+            Each window is one series: start weekday/time, then vehicle levels at a fixed 15-minute step; null marks a missing slot. Capacity is the latest value above, not repeated per point.
             Compare the same weekday and the same clock time in that history. Follow the recent 15-45 minute climb or drop rather than smoothing away lunch and evening peaks.
             On weekday mornings about 08:00-10:00 HKT, if the recent 15-minute slope is up, hourOffset 1 must not revert toward a lower historical average or median. On weekday evenings about 17:00-19:00 HKT, if the recent slope is down, hourOffset 1 must not revert toward a higher historical average or median.
             On weekday evenings about 17:00-19:00 HKT, if last week's same-weekday curve shows occupancy rising sharply into the next hour (an evening arrival surge), hourOffset 1 must follow that fill and must not stay pinned to a still-low pre-surge level.
@@ -492,8 +492,66 @@ public static class OccupancyForecast
             {slopeRule}Return exactly {HorizonHours} hourly forecasts for hourOffset 1 through {HorizonHours}, where 1 is one hour after the latest snapshot.
             currentLevel is an integer >= 0.{capRule}
             Reply with JSON only, no markdown, in this shape: {shape} with {HorizonHours} items.
-            History: [{history}]{blocks}
+            {history}{blocks}
             """;
+    }
+
+    // Week-earlier window and recent 48h are separate series (avoids multi-day null padding).
+    // Inside a series, missing 15-minute slots become null so later levels keep their clock time.
+    public static string FormatCompactHistory(IReadOnlyList<OccupancyPoint> points)
+    {
+        var sb = new StringBuilder();
+        sb.Append("History (Asia/Hong_Kong, 15-minute step, oldest-first; null = missing slot):");
+        // Tip-relative recent boundary matches GetRecentAsync's two-window shape (week-earlier, then recent).
+        var recentSince = SampleWindow(points[^1].SnapshotTime).RecentSince;
+        List<OccupancyPoint>? prior = null;
+        List<OccupancyPoint>? recent = null;
+        foreach (var p in points)
+        {
+            if (p.SnapshotTime < recentSince)
+                (prior ??= []).Add(p);
+            else
+                (recent ??= []).Add(p);
+        }
+
+        AppendSeries(sb, prior);
+        AppendSeries(sb, recent);
+        return sb.ToString();
+    }
+
+    static void AppendSeries(StringBuilder sb, List<OccupancyPoint>? series)
+    {
+        if (series is null || series.Count == 0) return;
+        var start = series[0].SnapshotTime;
+        var levels = new List<int?> { series[0].CurrentLevel };
+        for (var i = 1; i < series.Count; i++)
+        {
+            var p = series[i];
+            var slot = (int)Math.Round(
+                (p.SnapshotTime - start).TotalMinutes / HistoryStepMinutes,
+                MidpointRounding.AwayFromZero);
+            if (slot < 0) slot = 0;
+            while (levels.Count < slot)
+                levels.Add(null);
+            if (slot < levels.Count)
+                levels[slot] = p.CurrentLevel;
+            else
+                levels.Add(p.CurrentLevel);
+        }
+
+        var hk = HongKong(start);
+        sb.Append("\nstart ");
+        sb.Append(hk.ToString("ddd yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture));
+        sb.Append(": [");
+        for (var i = 0; i < levels.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            if (levels[i] is { } level)
+                sb.Append(level.ToString(CultureInfo.InvariantCulture));
+            else
+                sb.Append("null");
+        }
+        sb.Append(']');
     }
 
     static List<OccupancyPoint> HourlyNear(IReadOnlyList<OccupancyPoint> points, DateTimeOffset first, int count)
