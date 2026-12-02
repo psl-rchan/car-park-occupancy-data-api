@@ -523,11 +523,16 @@ public class ApiTests
         Assert.Contains("through the later of 6 hours after it and 02:00 the next morning", prompt);
         Assert.Contains("last 48 hours at about 15-minute cadence", prompt);
         Assert.Contains("Do not predict a currentLevel above 400.", prompt);
-        Assert.Contains("\"t\":\"Sun 2026-11-15 11:52:00 +08:00\",\"level\":205,\"cap\":400", prompt);
-        Assert.Contains("\"t\":\"Sun 2026-11-15 12:07:00 +08:00\",\"level\":210,\"cap\":400", prompt);
-        var older = prompt.IndexOf("\"level\":205", StringComparison.Ordinal);
-        var newer = prompt.IndexOf("\"level\":210", StringComparison.Ordinal);
-        Assert.True(older >= 0 && older < newer);
+        Assert.Contains("null marks a missing slot", prompt);
+        Assert.Contains("History (Asia/Hong_Kong, 15-minute step, oldest-first; null = missing slot):", prompt);
+        Assert.Contains("start Sun 2026-11-15 11:52: [205,210]", prompt);
+        Assert.DoesNotContain("\"cap\":400", prompt);
+        Assert.DoesNotContain("\"t\":", prompt);
+        // Week-earlier points are a separate series from the recent 48h window.
+        Assert.Contains("start Sun 2026-11-08 12:07:", prompt);
+        var weekStart = prompt.IndexOf("start Sun 2026-11-08 12:07:", StringComparison.Ordinal);
+        var recentStart = prompt.IndexOf("start Sun 2026-11-15 11:52: [205,210]", StringComparison.Ordinal);
+        Assert.True(weekStart >= 0 && recentStart > weekStart);
 
         Assert.Contains("Last week's same-weekday emptying curve (hourly actuals, Asia/Hong_Kong, 17:00 through 02:00 the next morning):", prompt);
         Assert.Contains("Sunday 2026-11-08 17:00 level 380 cap 400", prompt);
@@ -544,11 +549,50 @@ public class ApiTests
         Assert.Contains("Sunday 2026-11-08 16:07 level 250 cap 400", prompt);
 
         var recentOnly = OccupancyForecast.BuildPrompt("CP1", "Total", [At(latest, 210)]);
-        Assert.Contains("\"t\":\"Sun 2026-11-15 12:07:00 +08:00\",\"level\":210,\"cap\":400", recentOnly);
+        Assert.Contains("start Sun 2026-11-15 12:07: [210]", recentOnly);
         Assert.Contains("15-minute cadence", recentOnly);
         Assert.DoesNotContain("emptying curve", recentOnly);
         Assert.DoesNotContain("this clock time and the next 6 hours", recentOnly);
         Assert.DoesNotContain("Do not predict 0", recentOnly);
+    }
+
+    [Fact]
+    public void FormatCompactHistory_InsertsNullForMissingQuarterHour_AndStartsNewSeriesAfterLongGap()
+    {
+        var hk = TimeSpan.FromHours(8);
+        OccupancyPoint At(DateTimeOffset t, int level) => new()
+        {
+            SnapshotTime = t,
+            CountingCategory = "Total",
+            CurrentLevel = level,
+            Capacity = 400
+        };
+
+        var t0 = new DateTimeOffset(2026, 11, 15, 12, 0, 0, hk);
+        // One missing 15-minute slot inside the recent window.
+        var withGap = OccupancyForecast.FormatCompactHistory(
+        [
+            At(t0, 100),
+            At(t0.AddMinutes(30), 120),
+            At(t0.AddMinutes(45), 130)
+        ]);
+        Assert.Equal(
+            "History (Asia/Hong_Kong, 15-minute step, oldest-first; null = missing slot):\n"
+            + "start Sun 2026-11-15 12:00: [100,null,120,130]",
+            withGap);
+
+        // Multi-day gap between week-earlier and recent windows → two series, not hundreds of nulls.
+        var twoWindows = OccupancyForecast.FormatCompactHistory(
+        [
+            At(t0.AddHours(-168), 50),
+            At(t0.AddHours(-168).AddMinutes(15), 55),
+            At(t0, 100),
+            At(t0.AddMinutes(15), 110)
+        ]);
+        Assert.Contains("start Sun 2026-11-08 12:00: [50,55]", twoWindows);
+        Assert.Contains("start Sun 2026-11-15 12:00: [100,110]", twoWindows);
+        Assert.DoesNotContain(",null", twoWindows);
+        Assert.DoesNotContain("null,", twoWindows);
     }
 
     [Fact]
@@ -574,10 +618,9 @@ public class ApiTests
         Assert.Equal(6, forecasts[5].GetProperty("hourOffset").GetInt32());
         Assert.Equal(46, forecasts[5].GetProperty("currentLevel").GetInt32());
 
-        var older = gemini.LastPrompt!.IndexOf("\"level\":10", StringComparison.Ordinal);
-        var newer = gemini.LastPrompt.IndexOf("\"level\":40", StringComparison.Ordinal);
-        Assert.True(older >= 0 && older < newer);
-        Assert.DoesNotContain("\"level\":77", gemini.LastPrompt);
+        // Sparse store rows ~2h apart stay one series with null placeholders for missing slots.
+        Assert.Matches(@"\[10(,null)+,40\]", gemini.LastPrompt!);
+        Assert.DoesNotContain("77", gemini.LastPrompt);
     }
 
     [Fact]
@@ -992,8 +1035,8 @@ public class ApiTests
         Assert.Equal(HttpStatusCode.OK, res.StatusCode);
         var json = await Body(res);
         Assert.Equal("Total", json.GetProperty("countingCategory").GetString());
-        Assert.Contains("\"level\":10", gemini.LastPrompt);
-        Assert.DoesNotContain("\"level\":90", gemini.LastPrompt);
+        Assert.Contains("[10]", gemini.LastPrompt);
+        Assert.DoesNotContain("[90]", gemini.LastPrompt);
 
         var explicitTotal = await c.GetAsync("/api/occupancy/predict?carParkCode=CP1&countingCategory=Total");
         Assert.Equal(HttpStatusCode.OK, explicitTotal.StatusCode);
