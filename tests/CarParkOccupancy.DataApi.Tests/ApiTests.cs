@@ -1481,10 +1481,11 @@ public class ApiTests
 
         Assert.Equal("gemini-3.5-flash-lite", reply.Model);
         Assert.Equal("{\"ok\":true}", reply.Text);
-        Assert.False(captured!.Headers.Contains("x-goog-api-key"));
+        Assert.Equal("publisher-key", Assert.Single(captured!.Headers.GetValues("x-goog-api-key")));
         Assert.DoesNotContain("studio-key", captured.RequestUri!.ToString());
         Assert.DoesNotContain("alias-key", captured.RequestUri.ToString());
-        Assert.Equal("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent?key=publisher-key", captured.RequestUri.AbsoluteUri);
+        Assert.DoesNotContain("publisher-key", captured.RequestUri.ToString());
+        Assert.Equal("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent", captured.RequestUri.AbsoluteUri);
         Assert.DoesNotContain("publisher-key", requestBody);
         Assert.Contains("\"text\":\"history\"", requestBody);
         Assert.Contains("application/json", requestBody);
@@ -1509,8 +1510,9 @@ public class ApiTests
         using var http = new HttpClient(handler);
         var reply = await new GeminiClient(http, config).GenerateAsync("history", CancellationToken.None);
         Assert.Equal("gemini-3.8-flash-lite", reply.Model);
-        Assert.False(captured!.Headers.Contains("x-goog-api-key"));
-        Assert.Equal("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.8-flash-lite:generateContent?key=alias-key", captured.RequestUri!.AbsoluteUri);
+        Assert.Equal("alias-key", Assert.Single(captured!.Headers.GetValues("x-goog-api-key")));
+        Assert.DoesNotContain("alias-key", captured.RequestUri!.ToString());
+        Assert.Equal("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.8-flash-lite:generateContent", captured.RequestUri.AbsoluteUri);
     }
 
     [Fact]
@@ -1532,7 +1534,8 @@ public class ApiTests
         Assert.Equal((int)HttpStatusCode.BadGateway, failed.StatusCode);
         Assert.Contains("429", failed.Message);
         Assert.DoesNotContain("nope", failed.Message);
-        Assert.Equal("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent?key=k", captured!.RequestUri!.AbsoluteUri);
+        Assert.Equal("k", Assert.Single(captured!.Headers.GetValues("x-goog-api-key")));
+        Assert.Equal("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent", captured.RequestUri!.AbsoluteUri);
 
         var missing = await Assert.ThrowsAsync<GeminiException>(() =>
             new GeminiClient(http, new ConfigurationBuilder().Build()).GenerateAsync("p", CancellationToken.None));
