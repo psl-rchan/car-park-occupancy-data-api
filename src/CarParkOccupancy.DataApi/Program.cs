@@ -140,9 +140,13 @@ app.MapGet("/api/occupancy/predict", async (
     try
     {
         reply = await gemini.GenerateAsync(OccupancyForecast.BuildPrompt(carParkCode, usedCategory, recent.Points), cancellationToken);
+        await TryLogVertexTokenAsync(store, carParkCode, "AdHocPredict", reply.Model, succeeded: true, attemptNumber: 1,
+            reply.PromptTokenCount, reply.CandidatesTokenCount, reply.TotalTokenCount);
     }
     catch (GeminiException ex)
     {
+        await TryLogVertexTokenAsync(store, carParkCode, "AdHocPredict", ex.Model ?? OccupancyForecast.DefaultModel, succeeded: false, attemptNumber: 1,
+            ex.PromptTokenCount, ex.CandidatesTokenCount, ex.TotalTokenCount);
         return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode);
     }
 
@@ -304,6 +308,8 @@ static async Task<int?> TryForecastPlusOneAsync(
         {
             var reply = await gemini.GenerateAsync(
                 OccupancyForecast.BuildPrompt(official.CarParkCode, "Total", points), cancellationToken);
+            await TryLogVertexTokenAsync(store, official.CarParkCode, "OfficialHourly", reply.Model, succeeded: true, attempt + 1,
+                reply.PromptTokenCount, reply.CandidatesTokenCount, reply.TotalTokenCount);
             if (!OccupancyForecast.TryParse(reply.Text, out var hours))
                 continue;
             hours = OccupancyForecast.ApplyRecentSlope(points, hours);
@@ -313,13 +319,41 @@ static async Task<int?> TryForecastPlusOneAsync(
             hours = OccupancyForecast.ApplyWeekdayEveningFill(points, hours);
             return hours.First(h => h.HourOffset == 1).CurrentLevel;
         }
-        catch (GeminiException)
+        catch (GeminiException ex)
         {
+            await TryLogVertexTokenAsync(store, official.CarParkCode, "OfficialHourly", ex.Model ?? OccupancyForecast.DefaultModel, succeeded: false, attempt + 1,
+                ex.PromptTokenCount, ex.CandidatesTokenCount, ex.TotalTokenCount);
             // try again until attempts are exhausted
         }
     }
 
     return null;
+}
+
+// Token log must not fail the forecast response.
+static async Task TryLogVertexTokenAsync(
+    IOccupancyStore store, string carParkCode, string callPurpose, string modelName, bool succeeded, int? attemptNumber,
+    int? promptTokenCount, int? candidatesTokenCount, int? totalTokenCount)
+{
+    try
+    {
+        await store.InsertVertexTokenLogAsync(new VertexTokenLogRow
+        {
+            CallTimeHk = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8)),
+            CarParkCode = carParkCode,
+            CallPurpose = callPurpose,
+            ModelName = modelName,
+            Succeeded = succeeded,
+            AttemptNumber = attemptNumber,
+            PromptTokenCount = promptTokenCount,
+            CandidatesTokenCount = candidatesTokenCount,
+            TotalTokenCount = totalTokenCount
+        });
+    }
+    catch
+    {
+        // swallow: dbo.VertexTokenLog is observational only
+    }
 }
 
 static decimal? OccupancyPct(int level, int capacity) =>
@@ -398,18 +432,47 @@ public interface IOccupancyStore
     Task UpsertOfficialHourlyAsync(IReadOnlyCollection<OfficialHourlyRow> rows);
     Task<IReadOnlyList<OfficialHourlyRow>> GetOfficialHourlyAsync(
         string carParkCode, DateTimeOffset from, DateTimeOffset to);
+    Task InsertVertexTokenLogAsync(VertexTokenLogRow row);
 }
 
-public sealed record GeminiReply(string Model, string Text);
+public sealed record VertexTokenLogRow
+{
+    public DateTimeOffset CallTimeHk { get; init; }
+    public required string CarParkCode { get; init; }
+    public required string CallPurpose { get; init; }
+    public required string ModelName { get; init; }
+    public bool Succeeded { get; init; }
+    public int? AttemptNumber { get; init; }
+    public int? PromptTokenCount { get; init; }
+    public int? CandidatesTokenCount { get; init; }
+    public int? TotalTokenCount { get; init; }
+}
+
+public sealed record GeminiReply(
+    string Model,
+    string Text,
+    int? PromptTokenCount = null,
+    int? CandidatesTokenCount = null,
+    int? TotalTokenCount = null);
 
 public interface IGeminiClient
 {
     Task<GeminiReply> GenerateAsync(string prompt, CancellationToken cancellationToken);
 }
 
-public sealed class GeminiException(int statusCode, string message) : Exception(message)
+public sealed class GeminiException(
+    int statusCode,
+    string message,
+    string? model = null,
+    int? promptTokenCount = null,
+    int? candidatesTokenCount = null,
+    int? totalTokenCount = null) : Exception(message)
 {
     public int StatusCode { get; } = statusCode;
+    public string? Model { get; } = model;
+    public int? PromptTokenCount { get; } = promptTokenCount;
+    public int? CandidatesTokenCount { get; } = candidatesTokenCount;
+    public int? TotalTokenCount { get; } = totalTokenCount;
 }
 
 public readonly record struct HourForecast(int HourOffset, int CurrentLevel);
@@ -917,6 +980,15 @@ public class SqlOccupancyStore(IConfiguration config) : IOccupancyStore
         ORDER BY OfficialHourHk ASC
         """;
 
+    private const string InsertVertexTokenLogSql = """
+        INSERT INTO dbo.VertexTokenLog
+            (CallTimeHk, CarParkCode, CallPurpose, ModelName, Succeeded, AttemptNumber,
+             PromptTokenCount, CandidatesTokenCount, TotalTokenCount)
+        VALUES
+            (@CallTimeHk, @CarParkCode, @CallPurpose, @ModelName, @Succeeded, @AttemptNumber,
+             @PromptTokenCount, @CandidatesTokenCount, @TotalTokenCount)
+        """;
+
     public async Task InsertAsync(IReadOnlyCollection<OccupancyRow> rows)
     {
         await using var conn = new SqlConnection(config.GetConnectionString("CentralDb"));
@@ -1031,6 +1103,13 @@ public class SqlOccupancyStore(IConfiguration config) : IOccupancyStore
             ToTime = to
         })).AsList();
     }
+
+    public async Task InsertVertexTokenLogAsync(VertexTokenLogRow row)
+    {
+        await using var conn = new SqlConnection(config.GetConnectionString("CentralDb"));
+        await conn.OpenAsync();
+        await conn.ExecuteAsync(InsertVertexTokenLogSql, row);
+    }
 }
 
 /// <summary>
@@ -1072,41 +1151,56 @@ public sealed class GeminiClient(HttpClient http, IConfiguration config) : IGemi
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
         {
-            throw new GeminiException(StatusCodes.Status502BadGateway, "Gemini request failed.");
+            throw new GeminiException(StatusCodes.Status502BadGateway, "Gemini request failed.", model);
         }
 
         using (res)
         {
             var body = await res.Content.ReadAsStringAsync(cancellationToken);
             if (!res.IsSuccessStatusCode)
-                throw new GeminiException(StatusCodes.Status502BadGateway, $"Gemini returned HTTP {(int)res.StatusCode}.");
+                throw new GeminiException(StatusCodes.Status502BadGateway, $"Gemini returned HTTP {(int)res.StatusCode}.", model);
 
             string text;
+            int? promptTokens;
+            int? candidatesTokens;
+            int? totalTokens;
             try
             {
-                text = ReadModelText(body);
+                (text, promptTokens, candidatesTokens, totalTokens) = ReadResponse(body);
             }
             catch (JsonException)
             {
-                throw new GeminiException(StatusCodes.Status502BadGateway, "Gemini returned an unreadable response.");
+                throw new GeminiException(StatusCodes.Status502BadGateway, "Gemini returned an unreadable response.", model);
             }
 
             if (string.IsNullOrWhiteSpace(text))
-                throw new GeminiException(StatusCodes.Status502BadGateway, "Gemini returned an empty forecast.");
-            return new GeminiReply(model, text);
+                throw new GeminiException(StatusCodes.Status502BadGateway, "Gemini returned an empty forecast.", model,
+                    promptTokens, candidatesTokens, totalTokens);
+            return new GeminiReply(model, text, promptTokens, candidatesTokens, totalTokens);
         }
     }
 
     static string? FirstNonEmpty(params string?[] values) =>
         values.Select(v => string.IsNullOrWhiteSpace(v) ? null : v.Trim()).FirstOrDefault(v => v is not null);
 
-    static string ReadModelText(string body)
+    static (string Text, int? PromptTokenCount, int? CandidatesTokenCount, int? TotalTokenCount) ReadResponse(string body)
     {
         using var doc = JsonDocument.Parse(body);
-        if (!doc.RootElement.TryGetProperty("candidates", out var candidates))
-            return "";
+        int? prompt = null, candidates = null, total = null;
+        if (doc.RootElement.TryGetProperty("usageMetadata", out var usage))
+        {
+            if (usage.TryGetProperty("promptTokenCount", out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out var pv))
+                prompt = pv;
+            if (usage.TryGetProperty("candidatesTokenCount", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetInt32(out var cv))
+                candidates = cv;
+            if (usage.TryGetProperty("totalTokenCount", out var t) && t.ValueKind == JsonValueKind.Number && t.TryGetInt32(out var tv))
+                total = tv;
+        }
 
-        foreach (var candidate in candidates.EnumerateArray())
+        if (!doc.RootElement.TryGetProperty("candidates", out var candidateList))
+            return ("", prompt, candidates, total);
+
+        foreach (var candidate in candidateList.EnumerateArray())
         {
             if (!candidate.TryGetProperty("content", out var content) || !content.TryGetProperty("parts", out var parts))
                 continue;
@@ -1114,13 +1208,13 @@ public sealed class GeminiClient(HttpClient http, IConfiguration config) : IGemi
             string? text = null;
             foreach (var part in parts.EnumerateArray())
             {
-                if (part.TryGetProperty("text", out var t) && t.GetString() is { Length: > 0 } s)
+                if (part.TryGetProperty("text", out var el) && el.GetString() is { Length: > 0 } s)
                     text = s;
             }
-            if (text is not null) return text;
+            if (text is not null) return (text, prompt, candidates, total);
         }
 
-        return "";
+        return ("", prompt, candidates, total);
     }
 }
 

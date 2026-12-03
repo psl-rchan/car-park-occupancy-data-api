@@ -115,6 +115,16 @@ public class ApiTests
                 .ToList();
             return Task.FromResult(rows);
         }
+
+        public List<VertexTokenLogRow> VertexTokenLogs = [];
+        public Exception? VertexTokenLogError;
+        public Task InsertVertexTokenLogAsync(VertexTokenLogRow row)
+        {
+            if (VertexTokenLogError is not null)
+                return Task.FromException(VertexTokenLogError);
+            VertexTokenLogs.Add(row);
+            return Task.CompletedTask;
+        }
     }
 
     sealed class FakeGemini : IGeminiClient
@@ -125,6 +135,9 @@ public class ApiTests
         public int? TransientFailures;
         public int CallCount;
         public string? LastPrompt;
+        public int? PromptTokenCount;
+        public int? CandidatesTokenCount;
+        public int? TotalTokenCount;
 
         public Task<GeminiReply> GenerateAsync(string prompt, CancellationToken cancellationToken)
         {
@@ -136,12 +149,12 @@ public class ApiTests
                 {
                     TransientFailures = left - 1;
                     return Task.FromException<GeminiReply>(
-                        Error ?? new GeminiException((int)HttpStatusCode.BadGateway, "transient"));
+                        Error ?? new GeminiException((int)HttpStatusCode.BadGateway, "transient", "fake-model"));
                 }
-                return Task.FromResult(new GeminiReply("fake-model", Text));
+                return Task.FromResult(new GeminiReply("fake-model", Text, PromptTokenCount, CandidatesTokenCount, TotalTokenCount));
             }
             return Error is null
-                ? Task.FromResult(new GeminiReply("fake-model", Text))
+                ? Task.FromResult(new GeminiReply("fake-model", Text, PromptTokenCount, CandidatesTokenCount, TotalTokenCount))
                 : Task.FromException<GeminiReply>(Error);
         }
     }
@@ -1525,5 +1538,166 @@ public class ApiTests
             new GeminiClient(http, new ConfigurationBuilder().Build()).GenerateAsync("p", CancellationToken.None));
         Assert.Equal((int)HttpStatusCode.ServiceUnavailable, missing.StatusCode);
         Assert.Contains("Gemini__ApiKey", missing.Message);
+    }
+
+    [Fact]
+    public async Task Predict_LogsAdHocPredictVertexTokenRow()
+    {
+        var (c, store, gemini) = Create();
+        store.Rows.Add(Point("CP1", "Total", 40));
+        gemini.PromptTokenCount = 11;
+        gemini.CandidatesTokenCount = 7;
+        gemini.TotalTokenCount = 18;
+
+        Assert.Equal(HttpStatusCode.OK, (await c.GetAsync("/api/occupancy/predict?carParkCode=CP1")).StatusCode);
+
+        var log = Assert.Single(store.VertexTokenLogs);
+        Assert.Equal(TimeSpan.FromHours(8), log.CallTimeHk.Offset);
+        Assert.Equal("CP1", log.CarParkCode);
+        Assert.Equal("AdHocPredict", log.CallPurpose);
+        Assert.Equal("fake-model", log.ModelName);
+        Assert.True(log.Succeeded);
+        Assert.Equal(1, log.AttemptNumber);
+        Assert.Equal(11, log.PromptTokenCount);
+        Assert.Equal(7, log.CandidatesTokenCount);
+        Assert.Equal(18, log.TotalTokenCount);
+        // Prompt/completion text is not a VertexTokenLog column; only counts and call metadata are stored.
+        Assert.False(string.IsNullOrEmpty(gemini.LastPrompt));
+        Assert.DoesNotContain(gemini.LastPrompt!, log.ModelName);
+        Assert.DoesNotContain(SixHours, log.ModelName);
+    }
+
+    [Fact]
+    public async Task Predict_GeminiFailure_StillLogsVertexTokenRow()
+    {
+        var (c, store, gemini) = Create();
+        store.Rows.Add(Point("CP1", "Total", 40));
+        gemini.Error = new GeminiException((int)HttpStatusCode.BadGateway, "Gemini request failed.", "fake-model", 9, null, 9);
+
+        Assert.Equal(HttpStatusCode.BadGateway, (await c.GetAsync("/api/occupancy/predict?carParkCode=CP1")).StatusCode);
+
+        var log = Assert.Single(store.VertexTokenLogs);
+        Assert.Equal("AdHocPredict", log.CallPurpose);
+        Assert.False(log.Succeeded);
+        Assert.Equal(1, log.AttemptNumber);
+        Assert.Equal(9, log.PromptTokenCount);
+        Assert.Null(log.CandidatesTokenCount);
+        Assert.Equal(9, log.TotalTokenCount);
+    }
+
+    [Fact]
+    public async Task OfficialHourly_LogsEveryRetryAttempt_NotOnlyLastSuccess()
+    {
+        var (c, store, gemini) = Create();
+        var hour = OfficialHour.CurrentHongKongHour();
+        store.CatalogIsClosed["CP1"] = false;
+        store.Rows.Add(Point("CP1", "Total", 40, capacity: 80) with { SnapshotTime = hour });
+        gemini.TransientFailures = 2;
+        gemini.PromptTokenCount = 5;
+        gemini.CandidatesTokenCount = 3;
+        gemini.TotalTokenCount = 8;
+
+        Assert.Equal(HttpStatusCode.OK, (await c.PostAsync("/api/occupancy/official-hourly", content: null)).StatusCode);
+        Assert.Equal(3, gemini.CallCount);
+        Assert.Equal(3, store.VertexTokenLogs.Count);
+
+        Assert.Equal(1, store.VertexTokenLogs[0].AttemptNumber);
+        Assert.Equal(2, store.VertexTokenLogs[1].AttemptNumber);
+        Assert.Equal(3, store.VertexTokenLogs[2].AttemptNumber);
+        Assert.All(store.VertexTokenLogs, r =>
+        {
+            Assert.Equal("OfficialHourly", r.CallPurpose);
+            Assert.Equal("CP1", r.CarParkCode);
+            Assert.Equal(TimeSpan.FromHours(8), r.CallTimeHk.Offset);
+            Assert.Equal("fake-model", r.ModelName);
+        });
+        Assert.False(store.VertexTokenLogs[0].Succeeded);
+        Assert.False(store.VertexTokenLogs[1].Succeeded);
+        Assert.True(store.VertexTokenLogs[2].Succeeded);
+        Assert.Null(store.VertexTokenLogs[0].PromptTokenCount);
+        Assert.Null(store.VertexTokenLogs[0].CandidatesTokenCount);
+        Assert.Null(store.VertexTokenLogs[0].TotalTokenCount);
+        Assert.Equal(5, store.VertexTokenLogs[2].PromptTokenCount);
+        Assert.Equal(3, store.VertexTokenLogs[2].CandidatesTokenCount);
+        Assert.Equal(8, store.VertexTokenLogs[2].TotalTokenCount);
+    }
+
+    [Fact]
+    public async Task OfficialHourly_AllAttemptsFail_StillLogsEachAttempt()
+    {
+        var (c, store, gemini) = Create();
+        var hour = OfficialHour.CurrentHongKongHour();
+        store.CatalogIsClosed["CP1"] = false;
+        store.Rows.Add(Point("CP1", "Total", 40, capacity: 80) with { SnapshotTime = hour });
+        gemini.Error = new GeminiException((int)HttpStatusCode.BadGateway, "Gemini request failed.", "fake-model");
+
+        Assert.Equal(HttpStatusCode.OK, (await c.PostAsync("/api/occupancy/official-hourly", content: null)).StatusCode);
+        Assert.Equal(3, gemini.CallCount);
+        Assert.Equal(3, store.VertexTokenLogs.Count);
+        Assert.All(store.VertexTokenLogs, r =>
+        {
+            Assert.Equal("OfficialHourly", r.CallPurpose);
+            Assert.False(r.Succeeded);
+            Assert.Null(r.PromptTokenCount);
+            Assert.Null(r.CandidatesTokenCount);
+            Assert.Null(r.TotalTokenCount);
+        });
+        Assert.Equal(1, store.VertexTokenLogs[0].AttemptNumber);
+        Assert.Equal(2, store.VertexTokenLogs[1].AttemptNumber);
+        Assert.Equal(3, store.VertexTokenLogs[2].AttemptNumber);
+    }
+
+    [Fact]
+    public async Task Predict_VertexTokenLogInsertFailure_DoesNotFailForecast()
+    {
+        var (c, store, _) = Create();
+        store.Rows.Add(Point("CP1", "Total", 40));
+        store.VertexTokenLogError = new InvalidOperationException("log unavailable");
+
+        var res = await c.GetAsync("/api/occupancy/predict?carParkCode=CP1");
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        Assert.Empty(store.VertexTokenLogs);
+    }
+
+    [Fact]
+    public async Task GeminiClient_ParsesUsageMetadata_MissingFieldsStayNull()
+    {
+        var handler = new StubHandler((_, _) =>
+        {
+            var json = """{"candidates":[{"content":{"parts":[{"text":"{\"ok\":true}"}]}}],"usageMetadata":{"promptTokenCount":12,"totalTokenCount":20}}""";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) });
+        });
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Gemini:ApiKey"] = "k"
+        }).Build();
+
+        using var http = new HttpClient(handler);
+        var reply = await new GeminiClient(http, config).GenerateAsync("history", CancellationToken.None);
+        Assert.Equal("{\"ok\":true}", reply.Text);
+        Assert.Equal(12, reply.PromptTokenCount);
+        Assert.Null(reply.CandidatesTokenCount);
+        Assert.Equal(20, reply.TotalTokenCount);
+    }
+
+    [Fact]
+    public async Task GeminiClient_EmptyForecast_StillSurfacesUsageMetadataOnException()
+    {
+        var handler = new StubHandler((_, _) =>
+        {
+            var json = """{"candidates":[{"content":{"parts":[{"text":"   "}]}}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":0,"totalTokenCount":4}}""";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) });
+        });
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Gemini:ApiKey"] = "k"
+        }).Build();
+
+        using var http = new HttpClient(handler);
+        var ex = await Assert.ThrowsAsync<GeminiException>(() => new GeminiClient(http, config).GenerateAsync("p", CancellationToken.None));
+        Assert.Equal(4, ex.PromptTokenCount);
+        Assert.Equal(0, ex.CandidatesTokenCount);
+        Assert.Equal(4, ex.TotalTokenCount);
+        Assert.Equal("gemini-3.5-flash-lite", ex.Model);
     }
 }
