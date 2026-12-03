@@ -1113,8 +1113,8 @@ public class SqlOccupancyStore(IConfiguration config) : IOccupancyStore
 }
 
 /// <summary>
-/// Vertex AI publisher generateContent. Auth is an API key query parameter, not ADC.
-/// POST https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={api_key}
+/// Vertex AI publisher generateContent. Auth is an x-goog-api-key header, not ADC.
+/// POST https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent
 /// </summary>
 public sealed class GeminiClient(HttpClient http, IConfiguration config) : IGeminiClient
 {
@@ -1133,7 +1133,8 @@ public sealed class GeminiClient(HttpClient http, IConfiguration config) : IGemi
 
         using var req = new HttpRequestMessage(
             HttpMethod.Post,
-            $"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={Uri.EscapeDataString(key)}");
+            $"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent");
+        req.Headers.TryAddWithoutValidation("x-goog-api-key", key);
         req.Content = JsonContent.Create(new
         {
             contents = new[] { new { role = "user", parts = new[] { new { text = prompt } } } },
